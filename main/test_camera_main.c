@@ -21,7 +21,12 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+#include "usb/usb_host.h"
+#include "usb/uvc_host.h"
+#include <math.h>
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const char *TAG = "CAM_WEB";
@@ -47,8 +52,100 @@ static uint8_t *s_jpeg_buf = NULL;
 static size_t s_jpeg_buf_size = 0;
 
 static SemaphoreHandle_t s_frame_ready_sem = NULL;
+static SemaphoreHandle_t s_jpeg_mutex = NULL;
 static jpeg_encoder_handle_t s_jpeg_handle = NULL;
 static httpd_handle_t s_httpd = NULL;
+static httpd_handle_t s_stream_httpd = NULL;
+static esp_cam_sensor_device_t *s_sensor_dev = NULL;
+
+// ---- Pemilihan Kamera: CAM1 = MIPI-CSI (OV5647), CAM2 = USB UVC ----
+#define CAM_ID_MIPI 1
+#define CAM_ID_USB 2
+
+static volatile int s_active_cam = CAM_ID_MIPI;
+static bool s_cam1_ready = false;
+
+// ---- CAM2: USB UVC ----
+#define UVC_USB_HOST_PRIORITY 15
+#define UVC_FRAME_BUF_SIZE (1024 * 1024) // Maks ukuran 1 frame MJPEG yang diterima
+
+typedef struct {
+  uint16_t w;
+  uint16_t h;
+  float fps;
+} uvc_mode_t;
+
+// Dicoba berurutan sampai ada yang didukung kamera USB
+static const uvc_mode_t k_uvc_modes[] = {
+    {640, 480, 30}, {640, 480, 15}, {1280, 720, 15}, {800, 600, 15}, {320, 240, 30},
+};
+
+static volatile bool s_cam2_connected = false;
+static uvc_mode_t s_cam2_mode = {0};
+static uint8_t *s_uvc_frame_buf = NULL;
+static size_t s_uvc_frame_len = 0;
+static SemaphoreHandle_t s_uvc_frame_sem = NULL;
+static SemaphoreHandle_t s_uvc_mutex = NULL;
+
+// ---- Simulasi Sensor LDR (Flow sama persis dengan LdrAutoBrightness di firmware) ----
+#define LDR_RAW_DARK 300.0f
+#define LDR_RAW_BRIGHT 3800.0f
+#define LDR_GAIN_MIN 4.0f
+#define LDR_GAIN_MAX 64.0f
+#define LDR_EMA_ALPHA 0.35f
+#define LDR_GAIN_HYSTERESIS 1.5f
+
+static volatile int s_virtual_ldr_raw = 1800; // nilai awal (indoor/sedang)
+static float s_ldr_ema_raw = -1.0f;
+static float s_last_applied_gain = -1.0f;
+
+static float ldr_map_raw_to_gain(float raw) {
+  float norm = (raw - LDR_RAW_DARK) / (LDR_RAW_BRIGHT - LDR_RAW_DARK);
+  if (norm < 0.0f)
+    norm = 0.0f;
+  if (norm > 1.0f)
+    norm = 1.0f;
+  return LDR_GAIN_MAX - norm * (LDR_GAIN_MAX - LDR_GAIN_MIN);
+}
+
+static void ov5647_set_analog_gain(float gain) {
+  if (!s_sensor_dev || !s_sensor_dev->sccb_handle)
+    return;
+  if (gain < 1.0f)
+    gain = 1.0f;
+  const float max_gain = 1023.0f / 16.0f;
+  if (gain > max_gain)
+    gain = max_gain;
+  uint16_t reg = (uint16_t)(gain * 16.0f + 0.5f);
+  esp_err_t r = ESP_OK;
+  r |= esp_sccb_transmit_reg_a16v8(s_sensor_dev->sccb_handle, 0x350A,
+                                   (uint8_t)((reg >> 8) & 0xFF));
+  r |= esp_sccb_transmit_reg_a16v8(s_sensor_dev->sccb_handle, 0x350B,
+                                   (uint8_t)(reg & 0xFF));
+  ESP_LOGI(TAG, "LDR Auto-Brightness: raw=%.0f -> analog_gain=%.1fx (reg=0x%03x, err=0x%x)",
+           s_ldr_ema_raw, gain, reg, r);
+}
+
+static void ldr_auto_task(void *arg) {
+  while (1) {
+    if (s_sensor_dev != NULL) {
+      float raw = (float)s_virtual_ldr_raw;
+      if (s_ldr_ema_raw < 0.0f) {
+        s_ldr_ema_raw = raw;
+      } else {
+        s_ldr_ema_raw = LDR_EMA_ALPHA * raw + (1.0f - LDR_EMA_ALPHA) * s_ldr_ema_raw;
+      }
+
+      float target_gain = ldr_map_raw_to_gain(s_ldr_ema_raw);
+      if (s_last_applied_gain < 0.0f ||
+          fabsf(target_gain - s_last_applied_gain) >= LDR_GAIN_HYSTERESIS) {
+        ov5647_set_analog_gain(target_gain);
+        s_last_applied_gain = target_gain;
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(250));
+  }
+}
 
 // Callback: Driver meminta pointer buffer untuk menyimpan frame baru dari
 // kamera
@@ -72,7 +169,7 @@ static bool s_cam_trans_finished_cb(esp_cam_ctlr_handle_t handle,
 
 // Handler Halaman Utama Web (HTML Player)
 static esp_err_t index_handler(httpd_req_t *req) {
-  const char index_html[] =
+  static const char index_html[] =
       "<!DOCTYPE html>"
       "<html lang='id'>"
       "<head>"
@@ -111,16 +208,56 @@ static esp_err_t index_handler(httpd_req_t *req) {
       "  button:hover, a.btn:hover { background: #0369a1; }"
       "  .footer { margin-top: 16px; font-size: 0.85rem; color: #94a3b8; "
       "display: flex; justify-content: space-between; }"
+      "  .ldr-box { margin-top: 16px; background: #0f172a; border: 1px solid "
+      "#334155; border-radius: 12px; padding: 14px 18px; text-align: left; }"
+      "  .ldr-header { display: flex; justify-content: space-between; "
+      "align-items: center; margin-bottom: 8px; font-size: 0.95rem; }"
+      "  .ldr-slider { width: 100%; accent-color: #38bdf8; cursor: pointer; }"
+      "  .ldr-meta { display: flex; justify-content: space-between; font-size: "
+      "0.82rem; color: #94a3b8; margin-top: 6px; }"
+      "  .cam-tabs { display: flex; gap: 10px; justify-content: center; "
+      "margin-bottom: 14px; }"
+      "  .cam-tab { background: #0f172a; color: #cbd5e1; border: 2px solid "
+      "#334155; padding: 10px 20px; border-radius: 10px; min-width: 180px; "
+      "text-align: left; }"
+      "  .cam-tab:hover { background: #1e293b; }"
+      "  .cam-tab.active { border-color: #38bdf8; background: rgba(56,189,248,0.15); "
+      "color: #f8fafc; }"
+      "  .cam-tab b { display: block; font-size: 1rem; }"
+      "  .cam-tab small { font-size: 0.75rem; color: #94a3b8; }"
+      "  .st-ok { color: #4ade80; } .st-off { color: #f87171; }"
+      "  .ldr-box.disabled { opacity: 0.4; pointer-events: none; }"
       "</style>"
       "</head>"
       "<body>"
       "  <div class='card'>"
-      "    <h1>🐾 PurrStation Camera Viewer</h1>"
-      "    <div class='badge'><span class='dot'></span> LIVE BY "
-      "FAHREIZAIN</div>"
+      "    <h1>PurrStation Camera Viewer</h1>"
+      "    <div class='badge'><span class='dot'></span> AUTO-BRIGHTNESS (VIRTUAL LDR)</div>"
+      "    <div class='cam-tabs'>"
+      "      <button id='tab-1' class='cam-tab' onclick='selectCam(1)'>"
+      "<b>CAM1</b><small>MIPI-CSI OV5647 &middot; <span id='st-1'>...</span></small></button>"
+      "      <button id='tab-2' class='cam-tab' onclick='selectCam(2)'>"
+      "<b>CAM2</b><small>USB UVC &middot; <span id='st-2'>...</span></small></button>"
+      "    </div>"
       "    <div class='video-container'>"
-      "      <img id='stream-view' src='/stream' alt='Memuat video "
-      "streaming...' onerror='reloadStream()'>"
+      "      <img id='stream-view' src='' alt='Memuat video "
+      "streaming...' onerror='setTimeout(reloadStream, 1500)'>"
+      "    </div>"
+      "    <div class='ldr-box' id='ldr-box'>"
+      "      <div class='ldr-header'>"
+      "        <strong>Simulasi Sensor LDR (0 = Gelap, 4095 = Terang)</strong>"
+      "        <span id='ldr-info' style='color:#38bdf8;font-weight:bold;'>RAW: 1800 | Gain: ~38.3x</span>"
+      "      </div>"
+      "      <input id='ldr-slider' class='ldr-slider' type='range' min='0' "
+      "max='4095' value='1800' oninput='onLdrSlide(this.value)'>"
+      "      <div class='ldr-meta'>"
+      "        <span>Gelap (Gain 64x)</span>"
+      "        <label style='cursor:pointer;color:#e2e8f0;'>"
+      "          <input type='checkbox' id='auto-wave' onchange='toggleWave(this.checked)'> "
+      "Simulasi Perubahan Cahaya Otomatis"
+      "        </label>"
+      "        <span>Terang (Gain 4x)</span>"
+      "      </div>"
       "    </div>"
       "    <div class='btn-group'>"
       "      <button onclick='reloadStream()'>Reload Stream</button>"
@@ -128,14 +265,68 @@ static esp_err_t index_handler(httpd_req_t *req) {
       "(/capture)</a>"
       "    </div>"
       "    <div class='footer'>"
-      "      <span>Board: Waveshare ESP32-P4 (OV5647 MIPI)</span>"
-      "      <span>Resolusi: 1280x960</span>"
+      "      <span id='ft-cam'>Board: Waveshare ESP32-P4</span>"
+      "      <span id='ft-res'>Resolusi: -</span>"
       "    </div>"
       "  </div>"
       "  <script>"
+      "    const streamUrl = 'http://' + window.location.hostname + ':81/stream';"
       "    function reloadStream() {"
       "      var img = document.getElementById('stream-view');"
-      "      img.src = '/stream?t=' + new Date().getTime();"
+      "      img.src = streamUrl + '?t=' + new Date().getTime();"
+      "    }"
+      "    function renderCam(d) {"
+      "      [1, 2].forEach(i => {"
+      "        document.getElementById('tab-' + i).classList.toggle('active', d.active === i);"
+      "        const ok = i === 1 ? d.cam1 : d.cam2;"
+      "        const st = document.getElementById('st-' + i);"
+      "        st.textContent = ok ? (i === 1 ? 'siap' : 'terhubung') "
+      ": (i === 1 ? 'tidak terdeteksi' : 'belum dicolok');"
+      "        st.className = ok ? 'st-ok' : 'st-off';"
+      "      });"
+      "      document.getElementById('ldr-box').classList.toggle('disabled', d.active !== 1);"
+      "      document.getElementById('ft-cam').textContent = d.active === 1 ? "
+      "'Board: Waveshare ESP32-P4 (CAM1 OV5647 MIPI)' : 'Board: Waveshare ESP32-P4 (CAM2 USB UVC)';"
+      "      document.getElementById('ft-res').textContent = 'Resolusi: ' + d.res;"
+      "    }"
+      "    async function selectCam(id) {"
+      "      try {"
+      "        const res = await fetch('/cam?id=' + id);"
+      "        renderCam(await res.json());"
+      "        reloadStream();"
+      "      } catch (e) {}"
+      "    }"
+      "    async function pollCam() {"
+      "      try {"
+      "        const res = await fetch('/cam');"
+      "        renderCam(await res.json());"
+      "      } catch (e) {}"
+      "    }"
+      "    window.addEventListener('load', () => { pollCam().then(reloadStream); "
+      "setInterval(pollCam, 3000); });"
+      "    let ldrTimer = null;"
+      "    function onLdrSlide(val) {"
+      "      clearTimeout(ldrTimer);"
+      "      ldrTimer = setTimeout(async () => {"
+      "        try {"
+      "          const res = await fetch('/ldr?raw=' + val);"
+      "          const d = await res.json();"
+      "          document.getElementById('ldr-info').textContent = "
+      "            'RAW: ' + d.raw + ' | Gain: ' + d.gain.toFixed(1) + 'x';"
+      "        } catch (e) {}"
+      "      }, 80);"
+      "    }"
+      "    let waveInterval = null, waveDir = 1;"
+      "    function toggleWave(on) {"
+      "      if (!on) { clearInterval(waveInterval); return; }"
+      "      const s = document.getElementById('ldr-slider');"
+      "      waveInterval = setInterval(() => {"
+      "        let v = parseInt(s.value, 10) + waveDir * 250;"
+      "        if (v >= 4095) { v = 4095; waveDir = -1; }"
+      "        if (v <= 0) { v = 0; waveDir = 1; }"
+      "        s.value = v;"
+      "        onLdrSlide(v);"
+      "      }, 600);"
       "    }"
       "  </script>"
       "</body>"
@@ -145,9 +336,107 @@ static esp_err_t index_handler(httpd_req_t *req) {
   return httpd_resp_send(req, index_html, HTTPD_RESP_USE_STRLEN);
 }
 
-// Helper untuk mengambil 1 frame JPEG ter-encode
-static esp_err_t capture_single_jpeg(uint32_t *out_size) {
+// Handler input Virtual LDR dari slider web (/ldr?raw=0..4095)
+static esp_err_t ldr_handler(httpd_req_t *req) {
+  char query[64] = {0};
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+    char param[16] = {0};
+    if (httpd_query_key_value(query, "raw", param, sizeof(param)) == ESP_OK) {
+      int val = atoi(param);
+      if (val < 0) val = 0;
+      if (val > 4095) val = 4095;
+      s_virtual_ldr_raw = val;
+    }
+  }
+  float gain = ldr_map_raw_to_gain((float)s_virtual_ldr_raw);
+  char resp[96];
+  snprintf(resp, sizeof(resp), "{\"raw\":%d,\"gain\":%.2f}", s_virtual_ldr_raw, gain);
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  return httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+}
+
+// Handler pemilihan kamera (/cam?id=1|2). Tanpa query: hanya status.
+static esp_err_t cam_handler(httpd_req_t *req) {
+  char query[32] = {0};
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+    char param[8] = {0};
+    if (httpd_query_key_value(query, "id", param, sizeof(param)) == ESP_OK) {
+      int id = atoi(param);
+      if (id == CAM_ID_MIPI || id == CAM_ID_USB) {
+        if (id != s_active_cam) {
+          ESP_LOGI(TAG, "Kamera aktif diganti: CAM%d -> CAM%d", s_active_cam, id);
+        }
+        s_active_cam = id;
+      }
+    }
+  }
+
+  char res_str[24];
+  if (s_active_cam == CAM_ID_MIPI) {
+    snprintf(res_str, sizeof(res_str), "%dx%d", STREAM_WIDTH, STREAM_HEIGHT);
+  } else if (s_cam2_connected) {
+    snprintf(res_str, sizeof(res_str), "%ux%u@%.0ffps", s_cam2_mode.w,
+             s_cam2_mode.h, s_cam2_mode.fps);
+  } else {
+    snprintf(res_str, sizeof(res_str), "-");
+  }
+
+  char resp[128];
+  snprintf(resp, sizeof(resp),
+           "{\"active\":%d,\"cam1\":%s,\"cam2\":%s,\"res\":\"%s\"}",
+           s_active_cam, s_cam1_ready ? "true" : "false",
+           s_cam2_connected ? "true" : "false", res_str);
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  return httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+}
+
+// CAM2: Kamera UVC sudah mengirim MJPEG, jadi cukup salin frame terbaru
+// ke s_jpeg_buf (tanpa encode ulang).
+static esp_err_t capture_cam2_jpeg(uint32_t *out_size) {
+  if (!s_jpeg_buf || !s_uvc_frame_buf) {
+    return ESP_ERR_INVALID_STATE;
+  }
+  if (!s_cam2_connected) {
+    vTaskDelay(pdMS_TO_TICKS(200));
+    return ESP_ERR_INVALID_STATE;
+  }
+  if (xSemaphoreTake(s_uvc_frame_sem, pdMS_TO_TICKS(1500)) != pdTRUE) {
+    return ESP_ERR_TIMEOUT;
+  }
+  if (xSemaphoreTake(s_jpeg_mutex, pdMS_TO_TICKS(1500)) != pdTRUE) {
+    return ESP_ERR_TIMEOUT;
+  }
+  esp_err_t err = ESP_ERR_TIMEOUT;
+  if (xSemaphoreTake(s_uvc_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+    if (s_uvc_frame_len > 0 && s_uvc_frame_len <= s_jpeg_buf_size) {
+      memcpy(s_jpeg_buf, s_uvc_frame_buf, s_uvc_frame_len);
+      *out_size = s_uvc_frame_len;
+      err = ESP_OK;
+    } else {
+      err = ESP_ERR_INVALID_SIZE;
+    }
+    xSemaphoreGive(s_uvc_mutex);
+  }
+  xSemaphoreGive(s_jpeg_mutex);
+  return err;
+}
+
+// CAM1: Helper untuk mengambil 1 frame JPEG ter-encode dari MIPI-CSI
+static esp_err_t capture_cam1_jpeg(uint32_t *out_size) {
+  if (!s_cam1_ready) {
+    vTaskDelay(pdMS_TO_TICKS(200));
+    return ESP_ERR_INVALID_STATE;
+  }
+  if (!s_jpeg_handle || !s_raw_frame_buf || !s_jpeg_buf) {
+    return ESP_ERR_INVALID_STATE;
+  }
+  if (xSemaphoreTake(s_jpeg_mutex, pdMS_TO_TICKS(1500)) != pdTRUE) {
+    return ESP_ERR_TIMEOUT;
+  }
   if (xSemaphoreTake(s_frame_ready_sem, pdMS_TO_TICKS(1500)) != pdTRUE) {
+    xSemaphoreGive(s_jpeg_mutex);
     return ESP_ERR_TIMEOUT;
   }
 
@@ -163,9 +452,19 @@ static esp_err_t capture_single_jpeg(uint32_t *out_size) {
       .height = STREAM_HEIGHT,
   };
 
-  return jpeg_encoder_process(s_jpeg_handle, &enc_config, s_raw_frame_buf,
-                              s_raw_frame_size, s_jpeg_buf, s_jpeg_buf_size,
-                              out_size);
+  esp_err_t err = jpeg_encoder_process(s_jpeg_handle, &enc_config, s_raw_frame_buf,
+                                       s_raw_frame_size, s_jpeg_buf, s_jpeg_buf_size,
+                                       out_size);
+  xSemaphoreGive(s_jpeg_mutex);
+  return err;
+}
+
+// Ambil 1 frame JPEG dari kamera yang sedang aktif (CAM1 / CAM2)
+static esp_err_t capture_single_jpeg(uint32_t *out_size) {
+  if (s_active_cam == CAM_ID_USB) {
+    return capture_cam2_jpeg(out_size);
+  }
+  return capture_cam1_jpeg(out_size);
 }
 
 // Handler Snapshot Foto Tunggal (/capture)
@@ -229,30 +528,206 @@ static esp_err_t stream_handler(httpd_req_t *req) {
 // Start HTTP Web Server
 static void start_webserver(void) {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+  config.server_port = 80;
+  config.ctrl_port = 32768;
   config.max_uri_handlers = 8;
   config.stack_size = 8192;
+  config.lru_purge_enable = true;
 
   httpd_uri_t index_uri = {.uri = "/",
                            .method = HTTP_GET,
                            .handler = index_handler,
                            .user_ctx = NULL};
 
-  httpd_uri_t stream_uri = {.uri = "/stream",
-                            .method = HTTP_GET,
-                            .handler = stream_handler,
-                            .user_ctx = NULL};
-
   httpd_uri_t capture_uri = {.uri = "/capture",
                              .method = HTTP_GET,
                              .handler = capture_handler,
                              .user_ctx = NULL};
 
+  httpd_uri_t ldr_uri = {.uri = "/ldr",
+                         .method = HTTP_GET,
+                         .handler = ldr_handler,
+                         .user_ctx = NULL};
+
+  httpd_uri_t cam_uri = {.uri = "/cam",
+                         .method = HTTP_GET,
+                         .handler = cam_handler,
+                         .user_ctx = NULL};
+
   if (httpd_start(&s_httpd, &config) == ESP_OK) {
     httpd_register_uri_handler(s_httpd, &index_uri);
-    httpd_register_uri_handler(s_httpd, &stream_uri);
     httpd_register_uri_handler(s_httpd, &capture_uri);
-    ESP_LOGI(TAG, "Web Server berhasil berjalan di port 80!");
+    httpd_register_uri_handler(s_httpd, &ldr_uri);
+    httpd_register_uri_handler(s_httpd, &cam_uri);
+    ESP_LOGI(TAG, "Web Server utama berjalan di port 80!");
   }
+
+  // Server stream dipisah ke port 81 agar slider LDR tetap responsif tanpa terblokir
+  httpd_config_t stream_config = HTTPD_DEFAULT_CONFIG();
+  stream_config.server_port = 81;
+  stream_config.ctrl_port = 32769;
+  stream_config.max_uri_handlers = 4;
+  stream_config.stack_size = 8192;
+  stream_config.lru_purge_enable = true;
+
+  httpd_uri_t stream_uri = {.uri = "/stream",
+                            .method = HTTP_GET,
+                            .handler = stream_handler,
+                            .user_ctx = NULL};
+
+  if (httpd_start(&s_stream_httpd, &stream_config) == ESP_OK) {
+    httpd_register_uri_handler(s_stream_httpd, &stream_uri);
+    ESP_LOGI(TAG, "Stream Server berjalan di port 81!");
+  }
+}
+
+// ======================= CAM2: USB UVC =======================
+// Callback frame dari driver UVC (dipanggil dari task driver, bukan ISR)
+static bool uvc_frame_cb(const uvc_host_frame_t *frame, void *user_ctx) {
+  // Hanya salin frame jika CAM2 sedang dipilih (hemat bandwidth PSRAM)
+  if (s_active_cam != CAM_ID_USB || frame->data_len < 2 ||
+      frame->data_len > UVC_FRAME_BUF_SIZE) {
+    return true; // kembalikan frame ke driver
+  }
+  // Lewati frame MJPEG yang korup (harus diawali SOI 0xFFD8)
+  if (frame->data[0] != 0xFF || frame->data[1] != 0xD8) {
+    return true;
+  }
+  if (xSemaphoreTake(s_uvc_mutex, 0) == pdTRUE) {
+    memcpy(s_uvc_frame_buf, frame->data, frame->data_len);
+    s_uvc_frame_len = frame->data_len;
+    xSemaphoreGive(s_uvc_mutex);
+    xSemaphoreGive(s_uvc_frame_sem);
+  }
+  return true; // data sudah disalin, frame langsung dikembalikan
+}
+
+static void uvc_stream_event_cb(const uvc_host_stream_event_data_t *event,
+                                void *user_ctx) {
+  switch (event->type) {
+  case UVC_HOST_TRANSFER_ERROR:
+    ESP_LOGE(TAG, "CAM2: USB transfer error, err_no=%i",
+             event->transfer_error.error);
+    break;
+  case UVC_HOST_DEVICE_DISCONNECTED:
+    ESP_LOGW(TAG, "CAM2: Kamera USB dicabut");
+    s_cam2_connected = false;
+    uvc_host_stream_close(event->device_disconnected.stream_hdl);
+    break;
+  case UVC_HOST_FRAME_BUFFER_OVERFLOW:
+    ESP_LOGW(TAG, "CAM2: Frame buffer overflow");
+    break;
+  case UVC_HOST_FRAME_BUFFER_UNDERFLOW:
+    ESP_LOGW(TAG, "CAM2: Frame buffer underflow");
+    break;
+  default:
+    ESP_LOGW(TAG, "CAM2: Event UVC tidak dikenal: %d", event->type);
+    break;
+  }
+}
+
+static void usb_lib_task(void *arg) {
+  while (1) {
+    uint32_t event_flags;
+    usb_host_lib_handle_events(portMAX_DELAY, &event_flags);
+    if (event_flags & USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS) {
+      usb_host_device_free_all();
+    }
+  }
+}
+
+// Task yang menunggu kamera USB dicolok, membuka stream, dan membuka ulang
+// otomatis jika kamera dicabut lalu dicolok lagi.
+static void uvc_manager_task(void *arg) {
+  while (1) {
+    if (s_cam2_connected) {
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
+
+    uvc_host_stream_hdl_t stream = NULL;
+    for (size_t i = 0; i < sizeof(k_uvc_modes) / sizeof(k_uvc_modes[0]); i++) {
+      const uvc_mode_t *m = &k_uvc_modes[i];
+      uvc_host_stream_config_t cfg = {
+          .event_cb = uvc_stream_event_cb,
+          .frame_cb = uvc_frame_cb,
+          .user_ctx = NULL,
+          .usb =
+              {
+                  .vid = UVC_HOST_ANY_VID,
+                  .pid = UVC_HOST_ANY_PID,
+                  .uvc_stream_index = 0,
+              },
+          .vs_format =
+              {
+                  .h_res = m->w,
+                  .v_res = m->h,
+                  .fps = m->fps,
+                  .format = UVC_VS_FORMAT_MJPEG,
+              },
+          .advanced =
+              {
+                  .frame_size = 0, // pakai dwMaxVideoFrameSize dari kamera
+                  .number_of_frame_buffers = 3,
+                  .number_of_urbs = 3,
+                  .urb_size = 10 * 1024,
+                  .frame_heap_caps = MALLOC_CAP_SPIRAM,
+              },
+      };
+      if (uvc_host_stream_open(&cfg, pdMS_TO_TICKS(2000), &stream) == ESP_OK) {
+        s_cam2_mode = *m;
+        break;
+      }
+      stream = NULL;
+    }
+
+    if (!stream) {
+      ESP_LOGD(TAG, "CAM2: Belum ada kamera USB UVC / format tidak cocok");
+      vTaskDelay(pdMS_TO_TICKS(3000));
+      continue;
+    }
+
+    if (uvc_host_stream_start(stream) != ESP_OK) {
+      ESP_LOGE(TAG, "CAM2: Gagal memulai stream");
+      uvc_host_stream_close(stream);
+      vTaskDelay(pdMS_TO_TICKS(3000));
+      continue;
+    }
+
+    s_cam2_connected = true;
+    ESP_LOGI(TAG, "CAM2: Kamera USB UVC terhubung, MJPEG %ux%u@%.0ffps",
+             s_cam2_mode.w, s_cam2_mode.h, s_cam2_mode.fps);
+  }
+}
+
+static void init_cam2_usb_uvc(void) {
+  s_uvc_frame_sem = xSemaphoreCreateBinary();
+  s_uvc_mutex = xSemaphoreCreateMutex();
+  s_uvc_frame_buf = heap_caps_malloc(UVC_FRAME_BUF_SIZE, MALLOC_CAP_SPIRAM);
+  if (!s_uvc_frame_buf) {
+    ESP_LOGE(TAG, "CAM2: Gagal alokasi buffer frame UVC di PSRAM");
+    return;
+  }
+
+  const usb_host_config_t host_config = {
+      .skip_phy_setup = false,
+      .intr_flags = ESP_INTR_FLAG_LOWMED,
+  };
+  ESP_ERROR_CHECK(usb_host_install(&host_config));
+  xTaskCreatePinnedToCore(usb_lib_task, "usb_lib", 4096, NULL,
+                          UVC_USB_HOST_PRIORITY, NULL, tskNO_AFFINITY);
+
+  const uvc_host_driver_config_t uvc_driver_config = {
+      .driver_task_stack_size = 4 * 1024,
+      .driver_task_priority = UVC_USB_HOST_PRIORITY + 1,
+      .xCoreID = tskNO_AFFINITY,
+      .create_background_task = true,
+  };
+  ESP_ERROR_CHECK(uvc_host_install(&uvc_driver_config));
+
+  xTaskCreatePinnedToCore(uvc_manager_task, "uvc_mgr", 4096, NULL,
+                          UVC_USB_HOST_PRIORITY - 2, NULL, tskNO_AFFINITY);
+  ESP_LOGI(TAG, "CAM2: USB Host UVC siap, menunggu kamera dicolok...");
 }
 
 // Inisialisasi WiFi SoftAP Hotspot
@@ -283,40 +758,8 @@ static void init_wifi_softap(void) {
   ESP_LOGI(TAG, "=================================================");
 }
 
-void app_main(void) {
-  ESP_LOGI(TAG, "Memulai Test Camera Web Streaming...");
-
-  esp_err_t ret = nvs_flash_init();
-  if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
-      ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-    nvs_flash_erase();
-    nvs_flash_init();
-  }
-
-  s_frame_ready_sem = xSemaphoreCreateBinary();
-
-  // 1. Alokasi Buffer Gambar di PSRAM
-  s_raw_frame_size = STREAM_WIDTH * STREAM_HEIGHT * 2; // RGB565 (2 byte/pixel)
-  s_raw_frame_buf = heap_caps_aligned_alloc(64, s_raw_frame_size,
-                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
-  if (!s_raw_frame_buf) {
-    ESP_LOGE(TAG, "Gagal mengalokasikan frame buffer di PSRAM!");
-    return;
-  }
-
-  jpeg_encode_memory_alloc_cfg_t rx_mem_cfg = {
-      .buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER,
-  };
-  s_jpeg_buf = (uint8_t *)jpeg_alloc_encoder_mem(
-      STREAM_WIDTH * STREAM_HEIGHT * 2, &rx_mem_cfg, &s_jpeg_buf_size);
-
-  // 2. Inisialisasi Hardware JPEG Encoder
-  jpeg_encode_engine_cfg_t encode_eng_cfg = {
-      .intr_priority = 0,
-      .timeout_ms = 40,
-  };
-  ESP_ERROR_CHECK(jpeg_new_encoder_engine(&encode_eng_cfg, &s_jpeg_handle));
-
+// ======================= CAM1: MIPI-CSI OV5647 =======================
+static bool init_cam1_mipi(void) {
   // 3. Power LDO 2.5V untuk MIPI D-PHY
   esp_ldo_channel_handle_t ldo_mipi_phy = NULL;
   esp_ldo_channel_config_t ldo_cfg = {
@@ -367,8 +810,8 @@ void app_main(void) {
   }
 
   if (!sensor_dev) {
-    ESP_LOGE(TAG, "Kamera tidak terdeteksi! Periksa kabel pita.");
-    return;
+    ESP_LOGE(TAG, "CAM1: Kamera MIPI tidak terdeteksi! Periksa kabel pita.");
+    return false;
   }
 
   // Set Format Sensor OV5647
@@ -443,7 +886,64 @@ void app_main(void) {
   int stream_enable = 1;
   esp_cam_sensor_ioctl(sensor_dev, ESP_CAM_SENSOR_IOC_S_STREAM, &stream_enable);
 
-  // 8. Mulai WiFi Hotspot & Web Server
+  // Kunci exposure 10ms (anti-flicker) & aktifkan AGC manual (sama seperti firmware-esp32p4)
+  s_sensor_dev = sensor_dev;
+  if (s_sensor_dev && s_sensor_dev->sccb_handle) {
+    esp_sccb_transmit_reg_a16v8(s_sensor_dev->sccb_handle, 0x3503, 0x03);
+    esp_sccb_transmit_reg_a16v8(s_sensor_dev->sccb_handle, 0x3500, 0x01);
+    esp_sccb_transmit_reg_a16v8(s_sensor_dev->sccb_handle, 0x3501, 0xEC);
+    esp_sccb_transmit_reg_a16v8(s_sensor_dev->sccb_handle, 0x3502, 0x00);
+  }
+  xTaskCreate(ldr_auto_task, "ldr_auto_task", 4096, NULL, 5, NULL);
+  ESP_LOGI(TAG, "CAM1: Kamera MIPI-CSI siap");
+  return true;
+}
+
+void app_main(void) {
+  ESP_LOGI(TAG, "Memulai Test Camera Web Streaming...");
+
+  esp_err_t ret = nvs_flash_init();
+  if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
+      ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+    nvs_flash_erase();
+    nvs_flash_init();
+  }
+
+  s_frame_ready_sem = xSemaphoreCreateBinary();
+  s_jpeg_mutex = xSemaphoreCreateMutex();
+
+  // 1. Alokasi Buffer Gambar di PSRAM
+  s_raw_frame_size = STREAM_WIDTH * STREAM_HEIGHT * 2; // RGB565 (2 byte/pixel)
+  s_raw_frame_buf = heap_caps_aligned_alloc(64, s_raw_frame_size,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+  if (!s_raw_frame_buf) {
+    ESP_LOGE(TAG, "Gagal mengalokasikan frame buffer di PSRAM!");
+    return;
+  }
+
+  jpeg_encode_memory_alloc_cfg_t rx_mem_cfg = {
+      .buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER,
+  };
+  s_jpeg_buf = (uint8_t *)jpeg_alloc_encoder_mem(
+      STREAM_WIDTH * STREAM_HEIGHT * 2, &rx_mem_cfg, &s_jpeg_buf_size);
+
+  // 2. Inisialisasi Hardware JPEG Encoder
+  jpeg_encode_engine_cfg_t encode_eng_cfg = {
+      .intr_priority = 0,
+      .timeout_ms = 40,
+  };
+  ESP_ERROR_CHECK(jpeg_new_encoder_engine(&encode_eng_cfg, &s_jpeg_handle));
+
+  // 3. CAM1: MIPI-CSI (gagal tidak menghentikan program, agar CAM2 tetap bisa dites)
+  s_cam1_ready = init_cam1_mipi();
+
+  // 4. CAM2: USB UVC
+  init_cam2_usb_uvc();
+
+  s_active_cam = s_cam1_ready ? CAM_ID_MIPI : CAM_ID_USB;
+  ESP_LOGI(TAG, "Kamera aktif awal: CAM%d", s_active_cam);
+
+  // 5. Mulai WiFi Hotspot & Web Server
   init_wifi_softap();
   start_webserver();
 }
