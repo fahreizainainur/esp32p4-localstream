@@ -4,3 +4,6 @@ managed_components/
 .cache/
 sdkconfig
 sdkconfig.old
+
+# Kredensial WiFi lokal (salin dari main/wifi_credentials.h.example)
+main/wifi_credentials.h

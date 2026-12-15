@@ -35,3 +35,14 @@ CONFIG_CAMERA_OV5647_AUTO_DETECT_MIPI_INTERFACE_SENSOR=y
 # CAM2: USB UVC Host (setara example IDF peripherals/usb/host/uvc)
 CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=3000
 CONFIG_USB_HOST_HW_BUFFER_BIAS_IN=y
+
+# Streaming MJPEG lewat WiFi: buffer TCP default (5760 B) jauh lebih kecil dari
+# satu frame JPEG (~30-60 KB) sehingga stream tersendat. Diperbesar (dari test_usbcam).
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=65534
+CONFIG_LWIP_TCP_WND_DEFAULT=65534
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
+
+# Workaround: firmware esp-hosted di C6 lama (fw=0.0.0, tanpa SDIO SW_AGGR) mengirim
+# read > staging 1536 B di mode streaming -> 'exceeds staging target', WiFi macet.
+# Mode per-paket tidak memakai staging. Kembalikan ke STREAMING setelah C6 di-OTA.
+CONFIG_ESP_HOSTED_HOST_SDIO_RX_NONE=y

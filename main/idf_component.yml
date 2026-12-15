@@ -3,7 +3,8 @@ dependencies:
   espressif/esp_hosted: "*"
   espressif/esp_cam_sensor: "^1.7.0"
   espressif/esp_sccb_intf: "^0.0.8"
-  # CAM2: kamera USB UVC (USB Host). Di IDF v6 driver USB Host ikut ditarik otomatis (espressif/usb)
-  espressif/usb_host_uvc: "^2.2.0"
+  # CAM2: USB Host library. Driver UVC TIDAK diambil dari registry: dipakai salinan
+  # lokal yang sudah ditambal di components/usb_host_uvc (lihat README_PATCH.md)
+  espressif/usb: "^1.6.1"
   sensor_init:
     path: ${IDF_PATH}/examples/peripherals/camera/common_components/sensor_init

@@ -147,7 +147,7 @@ dependencies:
       require: private
       version: '>=5.5.3'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32s2
@@ -157,30 +157,6 @@ dependencies:
     - esp32h4
     - linux
     version: 1.6.1
-  espressif/usb_host_uvc:
-    component_hash: 7f24762a1fadbc43c76164c527c2bd1d6c972de22a15cb8b5f14d58e11de5b0e
-    dependencies:
-    - name: idf
-      require: private
-      version: '>=5.0'
-    - name: espressif/usb
-      registry_url: https://components.espressif.com
-      require: public
-      rules:
-      - if: idf_version >=6.0
-      - if: target not in ["linux"]
-      version: ^1.6.1
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    targets:
-    - esp32s2
-    - esp32s3
-    - esp32p4
-    - esp32h4
-    - esp32s31
-    - linux
-    version: 2.6.1
   espressif/wifi_remote_over_eppp:
     component_hash: 1fd6968af20f0b19e421f6b519b0a8caf81d689afc3783b564c28559e45f66ef
     dependencies:
@@ -214,8 +190,9 @@ direct_dependencies:
 - espressif/esp_hosted
 - espressif/esp_sccb_intf
 - espressif/esp_wifi_remote
-- espressif/usb_host_uvc
+- espressif/usb
+- idf
 - sensor_init
-manifest_hash: d60ee0170fa56f8836b5d68336a947bcd4202afb6c1e9973521574c3b5985769
+manifest_hash: 4e388227ad79c223e42321c8025e68600f2fd666700b91c975632cb93151a6a0
 target: esp32p4
 version: 3.0.0
